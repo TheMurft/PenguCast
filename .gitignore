@@ -1,0 +1,11 @@
+**/target/
+**/build/
+**/dist/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.env
+*.log
+.idea/
+.vscode/

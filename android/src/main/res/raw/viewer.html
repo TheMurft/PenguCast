@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PenguCast</title>
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent!important}
+body{display:grid;place-items:center}
+canvas{display:block;width:min(100vw,calc(100vh * var(--ratio,1)));height:auto;max-height:100vh;background:transparent;visibility:hidden}
+img{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas></canvas>
+<img id="stream" alt="" src="/stream">
+<script>
+const image=document.getElementById('stream');
+const canvas=document.querySelector('canvas');
+const ctx=canvas.getContext('2d');
+let angle=0,video=false,audioSession=null,connected=false;
+
+function draw(){
+  if(video&&image.naturalWidth&&image.naturalHeight){
+    const w=image.naturalWidth,h=image.naturalHeight;
+    const swap=angle===90||angle===270;
+    const W=swap?h:w,H=swap?w:h;
+    if(canvas.width!==W||canvas.height!==H){canvas.width=W;canvas.height=H}
+    canvas.style.setProperty('--ratio',W/H);
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.clearRect(0,0,W,H);
+    ctx.translate(W/2,H/2);
+    ctx.rotate(angle*Math.PI/180);
+    try{ctx.drawImage(image,-w/2,-h/2,w,h);canvas.style.visibility='visible'}catch(e){}
+  }else{
+    canvas.style.visibility='hidden';
+  }
+  requestAnimationFrame(draw);
+}
+
+function stopAudio(){
+  const session=audioSession;
+  audioSession=null;
+  if(!session)return;
+  session.controller.abort();
+  session.context.close().catch(()=>{});
+}
+
+async function startAudio(rate){
+  if(audioSession)return;
+  let context;
+  try{context=new (window.AudioContext||window.webkitAudioContext)({latencyHint:'interactive'})}catch(e){return}
+  const session={context,controller:new AbortController(),rate};
+  audioSession=session;
+  try{
+    // Some browsers keep this pending until the page receives a user gesture.
+    await context.resume();
+    if(audioSession!==session)return;
+    const response=await fetch('/audio',{signal:session.controller.signal,cache:'no-store'});
+    if(!response.ok||!response.body)throw Error();
+    const reader=response.body.getReader();
+    let cushion=.03,next=context.currentTime+cushion,odd=null,lastUnderrun=performance.now();
+    while(audioSession===session){
+      const {value,done}=await reader.read();
+      if(done)break;
+      let bytes=value;
+      if(odd!==null){
+        const joined=new Uint8Array(bytes.length+1);
+        joined[0]=odd;joined.set(bytes,1);bytes=joined;odd=null;
+      }
+      if(bytes.length%2){odd=bytes[bytes.length-1];bytes=bytes.subarray(0,bytes.length-1)}
+      if(!bytes.length)continue;
+      const n=bytes.length/2,buffer=context.createBuffer(1,n,rate);
+      const out=buffer.getChannelData(0),view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+      for(let i=0;i<n;i++)out[i]=view.getInt16(i*2,true)/32768;
+      const now=context.currentTime,wall=performance.now();
+      if(next<now){
+        cushion=Math.min(.10,cushion+.01);
+        lastUnderrun=wall;
+        next=now+cushion;
+      }else if(next>now+.18){
+        next=now+cushion;
+      }else if(wall-lastUnderrun>10000&&cushion>.03){
+        cushion=Math.max(.03,cushion-.005);
+        lastUnderrun=wall;
+      }
+      const node=context.createBufferSource();
+      node.buffer=buffer;node.connect(context.destination);node.start(next);next+=buffer.duration;
+    }
+  }catch(e){}finally{if(audioSession===session)stopAudio()}
+}
+
+function resumeAudio(){
+  if(audioSession&&audioSession.context.state==='suspended')
+    audioSession.context.resume().catch(()=>{});
+}
+document.addEventListener('pointerdown',resumeAudio);
+document.addEventListener('keydown',resumeAudio);
+
+async function update(){
+  try{
+    const responses=await Promise.all(['/rotation','/video-info','/audio-info'].map(
+      path=>fetch(path,{cache:'no-store'}).then(r=>r.text())
+    ));
+    if(!connected){image.src='/stream?retry='+Date.now();connected=true}
+    angle=Number(responses[0]);video=Number(responses[1])===1;
+    const rate=Number(responses[2]);
+    if(!rate&&audioSession)stopAudio();
+    if(rate&&audioSession&&audioSession.rate!==rate)stopAudio();
+    if(rate&&!audioSession)startAudio(rate);
+  }catch(e){
+    connected=false;video=false;stopAudio();
+  }
+  setTimeout(update,1000);
+}
+image.onerror=()=>setTimeout(()=>{image.src='/stream?retry='+Date.now()},1500);
+draw();update();
+</script>
+</body>
+</html>
